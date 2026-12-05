@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""mailbox-send —— 给交互式 pi 会话投递一条「用户消息」（配合 ~/pi-plugins/pi-mailbox，走 settings.packages 装载）。
+
+为什么需要它：tmux 托管会话（boot-*）走 `~/.pi/boot-agents/nudge.sh` 的 send-keys；
+用户自己在终端里开的 pi 会话没有 tmux pane 可打，也没有 stdin 通道，只能靠插件信箱。
+
+用法：
+  mailbox-send --list                 # 看名册（谁在线、忙闲、cwd、是否自动化托管）
+  mailbox-send --list --json
+  mailbox-send --all "消息…"           # 所有在线的手开会话（默认跳过自动化托管会话）
+  mailbox-send -C ~/some/repo "消息"    # cwd 等于/位于该目录下的会话
+  mailbox-send --pid 12345 "消息"       # 指定进程
+  mailbox-send --include-boot --all "…" # 连 tmux 托管的 boot-* 也算上（会和 nudge.sh 重复投递）
+  mailbox-send -n …                   # 干跑，只打印会投给谁
+
+选项：--from NAME（写进日志，默认 $MAILBOX_FROM 或调用者脚本名）、--stale SEC（心跳超过这么久的名册
+视为僵尸，默认 90s）、--json（配合 --list）。
+
+实现：把 {text, from, ts} 写进 `~/.pi/agent/mailbox/inbox/<pid>/<ts>-<rand>.json`；
+插件 4s 内轮询到并用 pi.sendUserMessage(deliverAs="followUp") 注入。投递结果看
+`~/.pi/agent/mailbox/logs/delivered.log`。
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import string
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path(os.path.expanduser("~"))
+MAILBOX = HOME / ".pi" / "agent" / "mailbox"
+PRESENCE = MAILBOX / "presence"
+INBOX = MAILBOX / "inbox"
+
+
+def parse(argv: list[str]) -> dict:
+    opts: dict = {
+        "mode": "send",
+        "all": True,
+        "dir": None,
+        "pid": None,
+        "include_boot": False,
+        "dry": False,
+        "json": False,
+        "stale": 90.0,
+        "from": os.environ.get("MAILBOX_FROM") or Path(sys.argv[0]).name,
+        "text": [],
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            opts["mode"] = "help"
+            return opts
+        if a in ("-l", "--list"):
+            opts["mode"] = "list"
+        elif a in ("-n", "--dry-run"):
+            opts["dry"] = True
+        elif a == "--json":
+            opts["json"] = True
+        elif a in ("--all", "-a"):
+            opts["all"] = True
+        elif a == "--include-boot":
+            opts["include_boot"] = True
+        elif a in ("-C", "--dir"):
+            i += 1
+            opts["dir"] = argv[i] if i < len(argv) else None
+            opts["all"] = False
+        elif a == "--pid":
+            i += 1
+            try:
+                opts["pid"] = int(argv[i])
+            except (IndexError, ValueError):
+                sys.exit("mailbox-send: --pid 需要数字")
+            opts["all"] = False
+        elif a == "--stale":
+            i += 1
+            try:
+                opts["stale"] = float(argv[i])
+            except (IndexError, ValueError):
+                sys.exit("mailbox-send: --stale 需要秒数")
+        elif a == "--from":
+            i += 1
+            opts["from"] = argv[i] if i < len(argv) else opts["from"]
+        elif a == "--":
+            opts["text"].extend(argv[i + 1 :])
+            break
+        elif a.startswith("-") and a != "-":
+            sys.exit(f"mailbox-send: 未知选项 {a}（--help 看用法）")
+        else:
+            opts["text"].append(a)
+        i += 1
+    return opts
+
+
+def _iso_to_epoch(value) -> float:
+    """插件用 Date.toISOString() 写 UTC（...Z）；兼容无时区/本地两种历史格式。"""
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:  # 没有时区就当本地时间
+        return dt.timestamp()
+    return dt.timestamp()
+
+
+def alive_entries(stale: float) -> list[dict]:
+    """名册里还活着的条目：心跳够新、进程还在。顺手清理僵尸文件（pid 已不存在）。"""
+    out: list[dict] = []
+    if not PRESENCE.is_dir():
+        return out
+    now = time.time()
+    for f in sorted(PRESENCE.glob("*.json")):
+        try:
+            data = json.loads(f.read_text())
+        except Exception:
+            continue
+        pid = int(data.get("pid") or 0)
+        alive = pid > 0 and Path(f"/proc/{pid}").exists()
+        if not alive:
+            f.unlink(missing_ok=True)  # 进程没了：名册条目是残留
+            continue
+        hb = _iso_to_epoch(data.get("heartbeatAt"))
+        if now - hb > stale:
+            continue
+        data["_age"] = round(now - hb, 1)
+        out.append(data)
+    return out
+
+
+def matches(entry: dict, opts: dict) -> bool:
+    if opts["pid"] is not None:
+        return int(entry.get("pid") or 0) == opts["pid"]
+    if not opts["include_boot"] and entry.get("boot"):
+        return False
+    if opts["dir"]:
+        target = Path(os.path.realpath(os.path.expanduser(opts["dir"])))
+        cwd = Path(os.path.realpath(str(entry.get("cwd") or "/")))
+        return cwd == target or target in cwd.parents
+    return True
+
+
+def deliver(entry: dict, text: str, sender: str, dry: bool) -> bool:
+    pid = int(entry["pid"])
+    inbox = INBOX / str(pid)
+    stamp = f"{int(time.time() * 1000)}-{''.join(random.choices(string.ascii_lowercase, k=4))}"
+    payload = {"text": text, "from": sender, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if dry:
+        print(f"[dry-run] 会投给 pid {pid}  ({entry.get('cwd')})  {len(text)} 字符")
+        return True
+    try:
+        inbox.mkdir(parents=True, exist_ok=True)
+        tmp = inbox / f".{stamp}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False))
+        tmp.rename(inbox / f"{stamp}.json")
+    except Exception as e:  # noqa: BLE001
+        print(f"[mailbox] pid {pid} 投递失败：{e}", file=sys.stderr)
+        return False
+    print(f"[mailbox] → pid {pid}  {entry.get('cwd')}  {len(text)} 字符")
+    return True
+
+
+def main() -> int:
+    opts = parse(sys.argv[1:])
+    if opts["mode"] == "help":
+        print(__doc__)
+        return 0
+    entries = alive_entries(opts["stale"])
+
+    if opts["mode"] == "list":
+        if opts["json"]:
+            print(json.dumps(entries, ensure_ascii=False, indent=1))
+            return 0
+        if not entries:
+            print("名册为空：没有在线交互 pi 会话（子代理/pi -p 不留名册）")
+            return 0
+        print(f"{'pid':<8}{'类型':<10}{'状态':<6}{'心跳':<8}cwd")
+        for e in entries:
+            print(
+                f"{e.get('pid'):<8}{'自动化' if e.get('boot') else '手开':<10}"
+                f"{'忙' if e.get('busy') else '闲':<6}{e.get('_age')}s{'':<4}{e.get('cwd')}"
+            )
+        return 0
+
+    text = " ".join(opts["text"]).strip()
+    if not text:
+        print("mailbox-send: 没有消息正文（--help 看用法）", file=sys.stderr)
+        return 2
+    targets = [e for e in entries if matches(e, opts)]
+    if not targets:
+        print("mailbox-send: 没有匹配的在线会话（--list 看名册；自动化 tmux 会话默认跳过，走 nudge.sh）",
+              file=sys.stderr)
+        return 3
+    ok = 0
+    for e in targets:
+        ok += 1 if deliver(e, text, opts["from"], opts["dry"]) else 0
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

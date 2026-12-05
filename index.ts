@@ -133,6 +133,12 @@ type MailboxState = {
 const state: MailboxState = { startedAt: new Date().toISOString(), delivered: 0 };
 
 const LOG_MAX_BYTES = 2 * 1024 * 1024;
+/** 已认领（`.delivering`）但这么久没投出去 = 认领它的进程死了，放回收件箱重投。 */
+const DELIVERING_STALE_MS = 10 * 60_000;
+/** 证据文件（.bad/.expired/.dropped）的保留期。 */
+const GARBAGE_AGE_MS = 7 * 86_400_000;
+/** 死 pid 收件箱目录的保留期：进程没了就没人再来投它，留一天给人看现场足够。 */
+const DEAD_INBOX_AGE_MS = 86_400_000;
 
 function logLine(kind: string, fields: Record<string, unknown>): void {
 	try {
@@ -152,6 +158,89 @@ function logLine(kind: string, fields: Record<string, unknown>): void {
 
 function ensureDirs(): void {
 	for (const dir of [PRESENCE_DIR, INBOX_DIR, LOG_DIR]) fs.mkdirSync(dir, { recursive: true });
+}
+
+/** pid 还活着吗？EPERM 也算活着（别人的进程）。 */
+function pidAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/** 文件/目录的 mtime；取不到按“现在”算（宁可晚删，不可误删）。 */
+function mtimeOf(target: string): number {
+	try {
+		return fs.statSync(target).mtimeMs;
+	} catch {
+		return Date.now();
+	}
+}
+
+/**
+ * 收件箱卫生（2026-12-05 审计）：
+ *   1. 认领后进程被杀 ⇒ `<name>.json.delivering` 永远不会被重新看到，超时放回 `.json` 重投（过期件会在投递前被扣下）；
+ *   2. `.bad/.expired/.dropped` 证据文件与死 pid 的收件箱目录无界增长（实测 576 个死目录），超过保留期清理。
+ */
+export function collectInboxGarbage(
+	inboxRoot: string = INBOX_DIR,
+	now: number = Date.now(),
+	isAlive: (pid: number) => boolean = pidAlive,
+): { requeued: number; removedDirs: number; removedFiles: number } {
+	const result = { requeued: 0, removedDirs: 0, removedFiles: 0 };
+	let dirs: string[];
+	try {
+		dirs = fs.readdirSync(inboxRoot);
+	} catch {
+		return result;
+	}
+	for (const name of dirs) {
+		const dir = path.join(inboxRoot, name);
+		let entries: string[];
+		try {
+			if (!fs.statSync(dir).isDirectory()) continue;
+			entries = fs.readdirSync(dir);
+		} catch {
+			continue;
+		}
+		const pid = Number(name);
+		let newest = mtimeOf(dir);
+		for (const entry of entries) {
+			const full = path.join(dir, entry);
+			newest = Math.max(newest, mtimeOf(full));
+			if (entry.endsWith(".json.delivering")) {
+				if (now - mtimeOf(full) < DELIVERING_STALE_MS) continue;
+				try {
+					fs.renameSync(full, full.slice(0, -".delivering".length));
+					result.requeued += 1;
+				} catch {
+					/* 别的进程刚投掉 */
+				}
+				continue;
+			}
+			if (!/\.(bad|expired|dropped)$/.test(entry)) continue;
+			if (now - mtimeOf(full) < GARBAGE_AGE_MS) continue;
+			try {
+				fs.rmSync(full, { force: true });
+				result.removedFiles += 1;
+			} catch {
+				/* ignore */
+			}
+		}
+		// 死 pid 的目录：谁也不会再来投它，过期后整个删掉
+		if (!isAlive(pid) && now - newest >= DEAD_INBOX_AGE_MS) {
+			try {
+				fs.rmSync(dir, { recursive: true, force: true });
+				result.removedDirs += 1;
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+	return result;
 }
 
 /** 会话被替换/重载后旧 ctx 会失效：立刻摘掉 timer 与名册，别每 2.5s 写一条错误。 */
@@ -214,10 +303,25 @@ function writePresence(pi: ExtensionAPI): void {
 	}
 }
 
+/** 把已认领的文件放回收件箱（下一轮再试）；失败就留着，别让异常吃掉整批。 */
+function requeueClaimed(inboxDir: string, claimed: string | undefined, name: string): void {
+	if (!claimed) return;
+	try {
+		fs.renameSync(claimed, path.join(inboxDir, name));
+	} catch {
+		/* 已被释放/删掉 */
+	}
+}
+
 /** 投递收件箱里所有消息；返回本轮投递条数。 */
 function drainInbox(pi: ExtensionAPI): number {
 	const inboxDir = state.inboxDir;
 	if (!inboxDir) return 0;
+	try {
+		collectInboxGarbage();
+	} catch {
+		/* 卫生动作失败不影响投递 */
+	}
 	let files: string[];
 	try {
 		files = fs.readdirSync(inboxDir).filter((f) => f.endsWith(".json"));
@@ -290,15 +394,7 @@ function drainInbox(pi: ExtensionAPI): number {
 				return false;
 			}
 			logLine("error", { where: "sendUserMessage", error: String(error) });
-			for (const f of consumed) {
-				const claimed = claimedByFile.get(f);
-				if (!claimed) continue;
-				try {
-					fs.renameSync(claimed, path.join(inboxDir as string, f)); // 放回收件箱，下一轮再试
-				} catch {
-					/* ignore */
-				}
-			}
+			for (const f of consumed) requeueClaimed(inboxDir as string, claimedByFile.get(f), f); // 放回收件箱，下一轮再试
 			return false;
 		}
 	};
@@ -319,6 +415,12 @@ function drainInbox(pi: ExtensionAPI): number {
 	}
 	if (plan.merged) {
 		send(plan.merged.text, "pi-auto", plan.merged.files);
+	}
+	// 已经认领但这一轮没投出去（send 失败 break / 合并失败）的，一律放回：
+	// 否则它们以 `.json.delivering` 留在磁盘上，扫描只看 `*.json` ⇒ 消息永久丢失。
+	for (const [name, claimed] of claimedByFile) {
+		if (!fs.existsSync(claimed)) continue;
+		requeueClaimed(inboxDir, claimed, name);
 	}
 	return delivered;
 }

@@ -1,11 +1,11 @@
 // pi-mailbox 名册门禁：pi-web 走 `--mode rpc`，若只在 tui 注册，网关就永远找不到会话（2026-12-04 微信入站停在 pending 的原因）。
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-async function boot({ mode, hasUI, throwStale = false }) {
+async function boot({ mode, hasUI, throwStale = false, send }) {
 	const home = mkdtempSync(join(tmpdir(), "pi-mailbox-test-"));
 	process.env.HOME = home;
 	const mod = await import(`../index.ts?t=${Math.random()}`); // 拿一份全新模块实例（PRESENCE_DIR 在加载时确定）
@@ -14,7 +14,10 @@ async function boot({ mode, hasUI, throwStale = false }) {
 	const pi = {
 		on: (event, cb) => ((handlers[event] = cb), undefined),
 		getSessionName: () => null,
-		sendUserMessage: (text) => sent.push(text),
+		sendUserMessage: (text) => {
+			if (send) return send(text, sent);
+			sent.push(text);
+		},
 		registerCommand: () => undefined,
 	};
 	const ctx = {
@@ -86,6 +89,76 @@ test("过期消息（expiresAt 已过）不注入：进程被杀后 pid 复用�
 	assert.match(readFileSync(logs, "utf8"), /昨天的指令/);
 	handlers.session_shutdown();
 	rmSync(home, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- 防丢消息 / 收件箱卫生（2026-12-05 审计）
+const { collectInboxGarbage } = await import(`../index.ts?t=${Math.random()}`);
+
+const ctxOf = { mode: "tui", hasUI: true, cwd: "/tmp/project", sessionManager: { getSessionId: () => "sid-1", getSessionFile: () => "/tmp/s.jsonl", getCwd: () => "/tmp/project" }, isIdle: () => true, ui: { notify: () => undefined } };
+
+/** 两只「微信」单发件（不同来源 ⇒ 不合并，逐条投） */
+function writeSingles(home) {
+	const { mkdirSync, writeFileSync } = fs;
+	const inboxDir = join(home, ".pi", "agent", "mailbox", "inbox", String(process.pid));
+	mkdirSync(inboxDir, { recursive: true });
+	for (const [name, text] of [
+		["1-a.json", "A"],
+		["2-b.json", "B"],
+	]) {
+		writeFileSync(join(inboxDir, name), JSON.stringify({ text, from: "wechat:x", ts: new Date().toISOString() }));
+	}
+	return inboxDir;
+}
+
+test("一条投递失败不得让同批其它消息卡死：剩余件必须放回收件箱，下一轮还能投", async () => {
+	let failA = true;
+	const { home, handlers, sent } = await boot({
+		mode: "tui",
+		hasUI: true,
+		send: (text) => {
+			if (text === "A" && failA) throw new Error("host refused followUp");
+			sent.push(text);
+		},
+	});
+	const inboxDir = writeSingles(home);
+	await handlers.session_start?.({}, ctxOf); // 第一轮：A 抛错 ⇒ break
+	assert.deepEqual(sent, [], "A 失败时同批不应有其他投递");
+	const left = fs.readdirSync(inboxDir).sort();
+	assert.deepEqual(left, ["1-a.json", "2-b.json"], "A/B 都必须放回收件箱（不得留成 .delivering）");
+	failA = false;
+	await handlers.session_start?.({}, ctxOf); // 第二轮：都投出去
+	assert.deepEqual(sent, ["A", "B"]);
+	assert.deepEqual(fs.readdirSync(inboxDir), [], "投完不留文件");
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
+});
+
+test("认领后进程被杀：过期 .delivering 放回重投，证据文件与死 pid 目录按保留期清理", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-mailbox-gc-"));
+	const live = join(root, String(process.pid));
+	const dead = join(root, "999999");
+	for (const d of [live, dead]) fs.mkdirSync(d, { recursive: true });
+	const stale = join(live, "m.json.delivering");
+	const fresh = join(live, "n.json.delivering");
+	fs.writeFileSync(stale, JSON.stringify({ text: "被杀前的件", from: "wechat:x" }));
+	fs.writeFileSync(fresh, JSON.stringify({ text: "别的进程正在投", from: "wechat:x" }));
+	const old = Date.now() - 3600_000; // 1h 前：超过 DELIVERING_STALE_MS(10m)，不到 7 天
+	fs.utimesSync(stale, old / 1000, old / 1000);
+	fs.writeFileSync(join(live, "x.json.bad"), "{}");
+	fs.writeFileSync(join(live, "y.json.expired"), "{}");
+	fs.writeFileSync(join(dead, "z.json.dropped"), "{}");
+	const weekAgo = (Date.now() - 8 * 86_400_000) / 1000;
+	for (const f of [join(live, "x.json.bad"), join(live, "y.json.expired"), join(dead, "z.json.dropped")]) fs.utimesSync(f, weekAgo, weekAgo);
+	const oldDir = (Date.now() - 8 * 86_400_000) / 1000;
+	fs.utimesSync(dead, oldDir, oldDir);
+	const r = collectInboxGarbage(root, Date.now(), (pid) => pid === process.pid);
+	assert.equal(r.requeued, 1, "只放回超时的那个");
+	assert.equal(existsSync(join(live, "m.json")), true, "过期认领要变回可投的 .json");
+	assert.equal(existsSync(fresh), true, "新鲜认领不能被抢");
+	assert.equal(r.removedFiles, 3, "超过保留期的证据文件都清掉（含随后整个删掉的死 pid 目录里的那份）");
+	assert.equal(r.removedDirs, 1, "死 pid 目录整体清掉");
+	assert.equal(existsSync(dead), false);
+	rmSync(root, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------- 投递计划（planDelivery）
