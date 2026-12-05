@@ -6,6 +6,10 @@
 
 不需要 tmux `send-keys`，也不需要 GUI 焦点。
 
+![mailbox-send](docs/demo.png)
+
+*实机截图：`mailbox-send --help`（名册、投递目标、选项与实现）。*
+
 ## 机制
 
 ```
