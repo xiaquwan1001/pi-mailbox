@@ -1,44 +1,44 @@
 {
-  "name": "pi-mailbox",
-  "version": "0.1.0",
-  "description": "File-mailbox channel into running interactive pi sessions: a presence roster plus inbox/<pid>/*.json that the extension injects as user messages (deliverAs=followUp), with expiresAt so stale items never look freshly received.",
-  "keywords": [
-    "pi",
-    "pi-package",
-    "pi-extension",
-    "pi-coding-agent",
-    "mailbox",
-    "presence",
-    "ipc"
-  ],
-  "type": "module",
-  "license": "MIT",
-  "author": "Qianhui Xu",
-  "engines": {
-    "node": ">=22.19.0"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+ssh://git@github.com/xiaquwan1001/pi-mailbox.git"
-  },
-  "homepage": "https://github.com/xiaquwan1001/pi-mailbox#readme",
-  "bugs": {
-    "url": "https://github.com/xiaquwan1001/pi-mailbox/issues"
-  },
-  "pi": {
-    "extensions": [
-      "./index.ts"
-    ]
-  },
-  "files": [
-    "index.ts",
-    "README.md"
-  ],
-  "scripts": {
-    "test": "node --test 'test/*.test.mjs'",
-    "validate": "npm test"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.0.0"
-  }
+	"name": "pi-mailbox",
+	"version": "0.2.0",
+	"description": "File-mailbox channel into running interactive pi sessions: a presence roster plus inbox/<pid>/*.json that the extension injects as user messages (deliverAs=followUp), with expiresAt so stale items never look freshly received.",
+	"keywords": [
+		"pi",
+		"pi-package",
+		"pi-extension",
+		"pi-coding-agent",
+		"mailbox",
+		"presence",
+		"ipc"
+	],
+	"type": "module",
+	"license": "MIT",
+	"author": "Qianhui Xu",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+ssh://git@github.com/xiaquwan1001/pi-mailbox.git"
+	},
+	"homepage": "https://github.com/xiaquwan1001/pi-mailbox#readme",
+	"bugs": {
+		"url": "https://github.com/xiaquwan1001/pi-mailbox/issues"
+	},
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"files": [
+		"index.ts",
+		"README.md"
+	],
+	"scripts": {
+		"test": "node --test 'test/*.test.mjs'",
+		"validate": "npm test"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": ">=1.0.0"
+	}
 }

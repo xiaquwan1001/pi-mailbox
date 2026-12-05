@@ -32,7 +32,89 @@ const LOG_DIR = path.join(MAILBOX, "logs");
 const POLL_MS = 4000;
 const HEARTBEAT_MS = 15000;
 
-type InboxMessage = { text?: string; from?: string; ts?: string; expiresAt?: string };
+type InboxMessage = {
+	text?: string;
+	from?: string;
+	ts?: string;
+	expiresAt?: string;
+	/** pi-auto 写的：这条属于哪个工作目录（同 cwd 的一次工作 → 只叫一轮）。 */
+	cwd?: string | null;
+	/** pi-auto 写的：timer / nudge / idle / handoff。 */
+	kind?: string | null;
+	/** pi-auto 写的：同 key 的未投递件只留一条。 */
+	dedupeKey?: string | null;
+};
+
+export type InboxItem = { file: string; message: InboxMessage };
+
+export type DeliveryPlan = {
+	/** 逐条投递（与你来信时的顺序、原文一致）。 */
+	singles: InboxItem[];
+	/** 同一批到达的 pi-auto 消息合成一条：只起一轮，不把会话叫 N 次。 */
+	merged: { text: string; files: string[] } | null;
+	/** 同 dedupeKey 的重复件 / 空件：扣下并留痕。 */
+	dropped: { file: string; reason: string }[];
+};
+
+/**
+ * 决定这一批信箱文件怎么投。
+ *
+ * 2026-12-05 事故：一轮忙完后信箱里躺着 6 条 pi-auto 计时器消息（dueAt 挤在 15 分钟内），
+ * 于是同一件事被叫 4 次、每次都从头核一遍状态。消息本身没写错，错在一次投递拆成 N 轮。
+ * 这里把「同一来源（pi-auto）同批到达」的合成一条；其他来源（微信网关等）一律原样单发。
+ */
+export function planDelivery(items: InboxItem[]): DeliveryPlan {
+	const dropped: DeliveryPlan["dropped"] = [];
+	const live: InboxItem[] = [];
+	// dedupeKey：同 key 只留最新（ts 越大越新；ts 相同看文件名，pi-auto 用毫秒前缀命名）
+	const newest = new Map<string, InboxItem>();
+	for (const it of items) {
+		const key = String(it.message.dedupeKey ?? "");
+		if (!key || it.message.from !== "pi-auto") {
+			live.push(it);
+			continue;
+		}
+		const prev = newest.get(key);
+		if (!prev) {
+			newest.set(key, it);
+			live.push(it);
+			continue;
+		}
+		// x 是否比 y 新：先看 ts，再退回文件名（pi-auto 用毫秒前缀命名，字典序=时间序）
+		const isNewerThan = (x: InboxItem, y: InboxItem) => {
+			const tx = Date.parse(String(x.message.ts ?? ""));
+			const ty = Date.parse(String(y.message.ts ?? ""));
+			if (Number.isFinite(tx) && Number.isFinite(ty) && tx !== ty) return tx > ty;
+			return x.file > y.file;
+		};
+		if (isNewerThan(it, prev)) {
+			newest.set(key, it);
+			const idx = live.indexOf(prev);
+			if (idx >= 0) live.splice(idx, 1);
+			live.push(it);
+			dropped.push({ file: prev.file, reason: `dedupe:${key}` });
+		} else {
+			dropped.push({ file: it.file, reason: `dedupe:${key}` });
+		}
+	}
+	const auto = live.filter((it) => it.message.from === "pi-auto");
+	const merged =
+		auto.length >= 2
+			? {
+					text:
+						`【pi-auto 汇总 ${auto.length} 条】同一批到达（多半是同一轮里排的几个到点唤起），按顺序处理：\n` +
+						auto.map((it, i) => `${i + 1}) ${String(it.message.text ?? "").trim()}`).join("\n"),
+					files: auto.map((it) => it.file),
+			  }
+			: null;
+	const mergedFiles = new Set(merged?.files ?? []);
+	return {
+		// 非 pi-auto 的（微信网关/手工 nudge）顺序不变；被合并的 pi-auto 件不再单发
+		singles: live.filter((it) => !mergedFiles.has(it.file)),
+		merged,
+		dropped,
+	};
+}
 
 // `expiresAt`（可选，ISO）：发送方限定这条消息的有效期。进程被杀的会话会把消息留在 `inbox/<pid>/`，
 // pid 一旦被新会话复用，这条旧指令就会像「刚收到」一样注入 —— 所以过期的直接扣下 + 留痕（logs/expired.log）。
@@ -142,7 +224,10 @@ function drainInbox(pi: ExtensionAPI): number {
 	} catch {
 		return 0;
 	}
-	let delivered = 0;
+	// 两阶段：先整批「认领 + 解析」（认领 = 改名 .delivering，抛错不会被重复投递），
+	// 再用 planDelivery 决定这一批发几条 —— 同批到达的 pi-auto 消息合成一条只起一轮。
+	const claimedByFile = new Map<string, string>();
+	const items: InboxItem[] = [];
 	for (const name of files.sort()) {
 		const full = path.join(inboxDir, name);
 		let message: InboxMessage;
@@ -157,14 +242,14 @@ function drainInbox(pi: ExtensionAPI): number {
 			}
 			continue;
 		}
-		// 先认领（改名）再投递：sendUserMessage 抛错时不会在下一轮被重复投递
 		const claimed = `${full}.delivering`;
 		try {
 			fs.renameSync(full, claimed);
 		} catch {
 			continue;
 		}
-		// 过期语义（2026-12-05）：发送方（微信网关）写明 expiresAt。
+		claimedByFile.set(name, claimed);
+		// 过期语义（2026-12-05）：发送方（微信网关 / pi-auto 计时器）写明 expiresAt。
 		// 进程被杀的会话会把消息留在 `inbox/<pid>/`；pid 被新会话复用时，这条旧指令会像“刚收到”一样注入。
 		// 过期就直接扣下，改名留证并记日志，不自作主张执行。
 		const expiresAt = Date.parse(String(message.expiresAt ?? ""));
@@ -177,35 +262,63 @@ function drainInbox(pi: ExtensionAPI): number {
 			logLine("expired", { pid: process.pid, from: message.from ?? "", expiresAt: message.expiresAt, text: String(message.text ?? "").slice(0, 200) });
 			continue;
 		}
-		const text = typeof message.text === "string" ? message.text.trim() : "";
-		if (!text) {
+		if (!(typeof message.text === "string" && message.text.trim())) {
 			fs.rmSync(claimed, { force: true });
 			continue;
 		}
+		items.push({ file: name, message });
+	}
+	if (!items.length) return 0;
+
+	const plan = planDelivery(items);
+	let delivered = 0;
+	const send = (text: string, from: string, consumed: string[]): boolean => {
 		try {
 			// followUp：空闲时立刻起一轮，忙时排在本轮工具调用之后（等同用户插话）
 			pi.sendUserMessage(text, { deliverAs: "followUp" });
-			fs.rmSync(claimed, { force: true });
+			for (const f of consumed) {
+				const claimed = claimedByFile.get(f);
+				if (claimed) fs.rmSync(claimed, { force: true });
+			}
 			delivered += 1;
 			state.delivered += 1;
-			logLine("delivered", {
-				pid: process.pid,
-				from: message.from ?? "",
-				chars: text.length,
-				text: text.slice(0, 200),
-			});
+			logLine("delivered", { pid: process.pid, from, chars: text.length, items: consumed.length, text: text.slice(0, 200) });
+			return true;
 		} catch (error) {
 			if (isStaleCtx(error)) {
 				teardown("stale-ctx:sendUserMessage");
-				return delivered;
+				return false;
 			}
 			logLine("error", { where: "sendUserMessage", error: String(error) });
-			try {
-				fs.renameSync(claimed, full); // 放回收件箱，下一轮再试
-			} catch {
-				/* ignore */
+			for (const f of consumed) {
+				const claimed = claimedByFile.get(f);
+				if (!claimed) continue;
+				try {
+					fs.renameSync(claimed, path.join(inboxDir as string, f)); // 放回收件箱，下一轮再试
+				} catch {
+					/* ignore */
+				}
 			}
+			return false;
 		}
+	};
+
+	for (const it of plan.dropped) {
+		const claimed = claimedByFile.get(it.file);
+		if (!claimed) continue;
+		try {
+			fs.renameSync(claimed, `${claimed}.dropped`);
+		} catch {
+			fs.rmSync(claimed, { force: true });
+		}
+		logLine("dropped", { pid: process.pid, file: it.file, reason: it.reason });
+	}
+	for (const it of plan.singles) {
+		const text = String(it.message.text ?? "").trim();
+		if (!send(text, it.message.from ?? "", [it.file])) break;
+	}
+	if (plan.merged) {
+		send(plan.merged.text, "pi-auto", plan.merged.files);
 	}
 	return delivered;
 }

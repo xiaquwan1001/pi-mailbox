@@ -87,3 +87,47 @@ test("过期消息（expiresAt 已过）不注入：进程被杀后 pid 复用�
 	handlers.session_shutdown();
 	rmSync(home, { recursive: true, force: true });
 });
+
+// ---------------------------------------------------------------- 投递计划（planDelivery）
+// 2026-12-05：一轮忙完信箱里躺着 6 条 pi-auto 计时器消息 ⇒ 同一件事被叫 4 次。
+// 规则：同批到达的 pi-auto 消息合成一条；其他来源原样单发；同 dedupeKey 只留最新。
+const { planDelivery } = await import(`../index.ts?t=${Math.random()}`);
+
+test("同批 3 条 pi-auto 消息合成一条（只起一轮），原文按序保留", () => {
+	const items = [1, 2, 3].map((i) => ({
+		file: `17000000000${i}-pi-auto-aa.json`,
+		message: { from: "pi-auto", kind: "timer", cwd: "/tmp/project", text: `到点事项 ${i}`, ts: `2026-12-05T11:0${i}:00.000Z` },
+	}));
+	const plan = planDelivery(items);
+	assert.equal(plan.singles.length, 0);
+	assert.ok(plan.merged);
+	assert.equal(plan.merged.files.length, 3);
+	assert.match(plan.merged.text, /【pi-auto 汇总 3 条】/);
+	assert.match(plan.merged.text, /1\) 到点事项 1[\s\S]*2\) 到点事项 2[\s\S]*3\) 到点事项 3/);
+});
+
+test("单条 pi-auto 消息不包装：原文直投（兼容老断言/老日志）", () => {
+	const plan = planDelivery([{ file: "a.json", message: { from: "pi-auto", text: "到点看读数", kind: "timer" } }]);
+	assert.equal(plan.merged, null);
+	assert.deepEqual(plan.singles.map((i) => i.message.text), ["到点看读数"]);
+});
+
+test("微信网关消息不被合并：与 pi-auto 混在同一批也各投各的", () => {
+	const plan = planDelivery([
+		{ file: "1-pi-auto.json", message: { from: "pi-auto", text: "auto-A" } },
+		{ file: "2-wechat.json", message: { from: "wechat-gateway", text: "微信问题" } },
+		{ file: "3-pi-auto.json", message: { from: "pi-auto", text: "auto-B" } },
+	]);
+	assert.deepEqual(plan.singles.map((i) => i.message.text), ["微信问题"]);
+	assert.equal(plan.merged.files.length, 2);
+});
+
+test("同 dedupeKey 只留最新，其余扣下并留痕", () => {
+	const plan = planDelivery([
+		{ file: "100-pi-auto.json", message: { from: "pi-auto", dedupeKey: "timer:/tmp/project", text: "旧", ts: "2026-12-05T11:00:00.000Z" } },
+		{ file: "200-pi-auto.json", message: { from: "pi-auto", dedupeKey: "timer:/tmp/project", text: "新", ts: "2026-12-05T11:05:00.000Z" } },
+	]);
+	assert.equal(plan.merged, null);
+	assert.deepEqual(plan.singles.map((i) => i.message.text), ["新"]);
+	assert.deepEqual(plan.dropped, [{ file: "100-pi-auto.json", reason: "dedupe:timer:/tmp/project" }]);
+});
