@@ -1,8 +1,9 @@
 # pi-mailbox
 
 **给正在跑的交互式 pi 会话递一句话。** 外部脚本（夜间收尾、watchdog、微信网关、手工 nudge）把一个 JSON
-落进文件信箱，插件在 4 秒内用 `pi.sendUserMessage(text, { deliverAs: "followUp" })` 注入 —— 等同于用户自己
-敲了这句话，会真正起一轮；会话忙时排在本轮之后，不打断正在跑的活。
+落进文件信箱，插件在 4 秒内用 `pi.sendUserMessage(text, { deliverAs })` 注入 —— 等同于用户自己
+敲了这句话，会真正起一轮。默认 `deliverAs="steer"`：**会话忙时在下一个窗口就插进去**
+（当前 assistant turn 的工具调用跑完、下一次 LLM 调用之前），不等 agent 正式收尾。
 
 不需要 tmux `send-keys`，也不需要 GUI 焦点。
 
@@ -15,10 +16,10 @@
 ```
 名册：~/.pi/agent/mailbox/presence/<pid>.json     pid / sessionId / sessionFile / cwd / mode / boot / busy / heartbeatAt
                  ▲ 每 15s 刷新，退出即删
-投递：~/.pi/agent/mailbox/inbox/<pid>/*.json      { text, from, ts, expiresAt? }
+投递：~/.pi/agent/mailbox/inbox/<pid>/*.json      { text, from, ts, expiresAt?, deliverAs? }
                  │ 每 4s 扫描 → 先改名认领（.delivering）再注入，失败放回，不重复投递
                  ▼
-            该会话上下文（followUp）
+            该会话上下文（steer：下一个窗口；跟 followUp 才等收尾）
 ```
 
 - **信箱根只有一个解析口径**（`mailboxRoot(env)`）：`PI_MAILBOX_DIR` > 旧名 `PI_AUTO_MAILBOX_DIR` /
@@ -53,6 +54,21 @@
 一样注入。微信网关据此给入站消息写 12 小时有效期（`PI_WECHAT_INBOX_TTL_MS`，`0` = 不过期）。
 不带 `expiresAt` 的消息（如 `mailbox-send` 手工投递）照旧投递。
 
+## 投递时机：默认「下一个窗口」（`steer`）
+
+`followUp` 要等 agent「本轮所有工具调用跑完、正式收尾」才注入 —— 一条「后台命令结束」的通知会
+排在一整轮长活后面，信箱里积压一串、时效性全丢（2026-12-05 实测：通知等了一整轮 40 分钟）。
+所以默认改成 `steer`：当前 assistant turn 的工具调用跑完、下一次 LLM 调用之前就进上下文，
+即「下一个窗口」；会话空闲时两种模式都是立即起一轮，没区别。
+
+| 谁 | 怎么写 |
+|---|---|
+| 默认（微信、`mailbox-send`、pi-auto 的 timer/nudge/bg-done） | 不写，用 `steer` |
+| 必须等这一轮干完（pi-auto 的 `handoff`） | 消息里 `"deliverAs": "followUp"`（或 `mailbox-send --follow-up`） |
+| 整个进程回退旧口径 | `PI_MAILBOX_DELIVER=followUp` |
+
+同一批合并的 pi-auto 消息取**最新一条**的时机；写错的值当没写（不吞消息）。
+
 ## 发送端
 
 ```bash
@@ -60,6 +76,7 @@ mailbox-send --list                 # 谁在线、忙闲、cwd、是否自动化
 mailbox-send --all "消息…"           # 所有在线的手开会话（默认跳过自动化托管会话）
 mailbox-send -C ~/some/repo "消息"    # cwd 等于/位于该目录下的会话
 mailbox-send --pid 12345 "消息"       # 指定进程
+mailbox-send --follow-up "消息…"      # 等这一轮收尾再插（默认下一个窗口就插）
 mailbox-send -n …                   # 干跑，只打印会投给谁
 ```
 
@@ -77,7 +94,7 @@ ln -s ~/pi-plugins/pi-mailbox ~/.pi/agent/extensions/pi-mailbox
 ## 边界
 
 - 只在交互会话工作；一次投递等于一句「用户插话」，不会自动回滚、不会替代会话自己的续轮（那是 `grow_loop` 的事）。
-- 名册里的 `busy` 只是提示，投递不排队等待空闲（`followUp` 本身就是排队语义）。
+- 名册里的 `busy` 只是提示，投递不排队等待空闲（`steer`/`followUp` 本身就是排队语义）。
 
 ## 测试
 
@@ -85,4 +102,5 @@ ln -s ~/pi-plugins/pi-mailbox ~/.pi/agent/extensions/pi-mailbox
 npm test   # node --test 'test/*.test.mjs'
 ```
 
-覆盖：rpc 会话必须进名册、无 UI 会话不进名册、旧 ctx 失效不刷错误日志、过期件不注入且留痕。
+覆盖：rpc 会话必须进名册、无 UI 会话不进名册、旧 ctx 失效不刷错误日志、过期件不注入且留痕、
+投递时机（默认 `steer` / 消息自带 `deliverAs` / `PI_MAILBOX_DELIVER`）、防丢消息与收件箱卫生、同批合并与去重。

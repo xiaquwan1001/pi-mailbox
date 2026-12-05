@@ -10,8 +10,10 @@
  *   1. 每个 TUI 会话写一份在线名册 `<mailboxRoot()>/presence/<pid>.json`
  *      （pid / sessionId / sessionFile / cwd / 是否自动化托管 / 心跳时间），每 15s 刷新，退出时删除。
  *   2. 外部脚本 `bin/mailbox-send` 往 `<mailboxRoot()>/inbox/<pid>/` 落一个 JSON 文件。
- *   3. 本插件每 4s 扫自己的收件箱，读到就用 `pi.sendUserMessage(text, {deliverAs:"followUp"})`
- *      注入 —— 等同于用户自己敲这句话（会真正起一轮），忙时排在本轮之后，不打断在跑的活。
+ *   3. 本插件每 4s 扫自己的收件箱，读到就用 `pi.sendUserMessage(text, { deliverAs })` 注入 ——
+ *      等同于用户自己敲这句话（会真正起一轮）。`deliverAs` 默认 `"steer"`：忙时在**下一个窗口**
+ *      （当前 assistant turn 的工具调用跑完、下一次 LLM 调用之前）就进上下文，不等 agent 收尾；
+ *      需要「等这轮干完再说」的发送方写 `deliverAs: "followUp"`（见 `resolveDeliverAs()`）。
  *
  * 边界：
  *   - 只在有 UI 的会话注册（`tui` 与 `rpc`；pi-web 就是 rpc）；`pi -p` / `json` 模式不留名册。
@@ -78,7 +80,36 @@ type InboxMessage = {
 	kind?: string | null;
 	/** pi-auto 写的：同 key 的未投递件只留一条。 */
 	dedupeKey?: string | null;
+	/** 发送方指定的投递时机：`"steer"`（下一个窗口，默认）/ `"followUp"`（等本轮收尾）。 */
+	deliverAs?: string | null;
 };
+
+export type DeliverAs = "steer" | "followUp";
+
+function normalizeDeliverAs(raw: unknown): DeliverAs | undefined {
+	const value = String(raw ?? "").trim().toLowerCase();
+	if (value === "steer") return "steer";
+	if (value === "followup" || value === "follow-up" || value === "follow_up") return "followUp";
+	return undefined;
+}
+
+/**
+ * 这条消息什么时候进上下文（2026-12-05 用户反馈修正）。
+ *
+ * 旧口径一律 `followUp`：它要等 agent「这一轮所有工具调用跑完、正式收尾」才注入，于是
+ * 「后台命令结束」这种通知会排在一整轮长活后面 —— 信箱积压、失去时效性（实测一条 bg-done 通知
+ * 等了整轮 40 分钟）。`steer` 是 pi 的默认口径：当前 assistant turn 的工具调用跑完、下一次 LLM
+ * 调用之前就注入，即「下一个窗口」；空闲时两者都立即起一轮，没有区别。
+ *
+ * 优先级：消息自带 `deliverAs` > 环境变量 `PI_MAILBOX_DELIVER` > `"steer"`。
+ * 写错的值一律当没写（老写方没有这个字段，不能因为读方升级就吞消息）。
+ */
+export function resolveDeliverAs(
+	message: InboxMessage,
+	env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): DeliverAs {
+	return normalizeDeliverAs(message.deliverAs) ?? normalizeDeliverAs(env.PI_MAILBOX_DELIVER) ?? "steer";
+}
 
 export type InboxItem = { file: string; message: InboxMessage };
 
@@ -445,6 +476,7 @@ function drainInbox(pi: ExtensionAPI): number {
 	// 两阶段：先整批「认领 + 解析」（认领 = 改名 .delivering，抛错不会被重复投递），
 	// 再用 planDelivery 决定这一批发几条 —— 同批到达的 pi-auto 消息合成一条只起一轮。
 	const claimedByFile = new Map<string, string>();
+	const messageByFile = new Map<string, InboxMessage>();
 	const items: InboxItem[] = [];
 	for (const name of files.sort()) {
 		const full = path.join(inboxDir, name);
@@ -484,22 +516,24 @@ function drainInbox(pi: ExtensionAPI): number {
 			continue;
 		}
 		items.push({ file: name, message });
+		messageByFile.set(name, message);
 	}
 	if (!items.length) return 0;
 
 	const plan = planDelivery(items);
 	let delivered = 0;
-	const send = (text: string, from: string, consumed: string[]): boolean => {
+	const send = (text: string, from: string, consumed: string[], deliverAs: DeliverAs): boolean => {
 		try {
-			// followUp：空闲时立刻起一轮，忙时排在本轮工具调用之后（等同用户插话）
-			pi.sendUserMessage(text, { deliverAs: "followUp" });
+			// steer（默认）：忙时在下一个窗口（当前 turn 的工具调用跑完后、下次 LLM 调用前）就注入，
+			// 等同用户插话；空闲时直接起一轮。followUp：等本轮收尾（发送方显式要求时才用）。
+			pi.sendUserMessage(text, { deliverAs });
 			for (const f of consumed) {
 				const claimed = claimedByFile.get(f);
 				if (claimed) fs.rmSync(claimed, { force: true });
 			}
 			delivered += 1;
 			state.delivered += 1;
-			logLine("delivered", { pid: process.pid, from, chars: text.length, items: consumed.length, text: text.slice(0, 200) });
+			logLine("delivered", { pid: process.pid, from, deliverAs, chars: text.length, items: consumed.length, text: text.slice(0, 200) });
 			return true;
 		} catch (error) {
 			if (isStaleCtx(error)) {
@@ -524,10 +558,13 @@ function drainInbox(pi: ExtensionAPI): number {
 	}
 	for (const it of plan.singles) {
 		const text = String(it.message.text ?? "").trim();
-		if (!send(text, it.message.from ?? "", [it.file])) break;
+		if (!send(text, it.message.from ?? "", [it.file], resolveDeliverAs(it.message))) break;
 	}
 	if (plan.merged) {
-		send(plan.merged.text, "pi-auto", plan.merged.files);
+		// 合并批的时机跟「最新那一条」走：同批里若有发送方显式写的 deliverAs（如 handoff 用 followUp），
+		// 以最后到达的那条为准，避免一次合并把「等收尾」抬成「插进当前轮」。
+		const newest = [...plan.merged.files].reverse().map((f) => messageByFile.get(f)).find(Boolean);
+		send(plan.merged.text, "pi-auto", plan.merged.files, resolveDeliverAs(newest ?? {}));
 	}
 	// 已经认领但这一轮没投出去（send 失败 break / 合并失败）的，一律放回：
 	// 否则它们以 `.json.delivering` 留在磁盘上，扫描只看 `*.json` ⇒ 消息永久丢失。

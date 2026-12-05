@@ -1,7 +1,7 @@
 {
   "name": "pi-mailbox",
-  "version": "0.3.0",
-  "description": "File-mailbox channel into running interactive pi sessions: a presence roster plus inbox/<pid>/*.json that the extension injects as user messages (deliverAs=followUp), with expiresAt so stale items never look freshly received.",
+  "version": "0.4.0",
+  "description": "File-mailbox channel into running interactive pi sessions: a presence roster plus inbox/<pid>/*.json that the extension injects as user messages (deliverAs=steer by default: next window, not after the run settles; per-message followUp opt-in), with expiresAt so stale items never look freshly received.",
   "keywords": [
     "pi",
     "pi-package",

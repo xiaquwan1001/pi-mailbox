@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — 2026-12-05
+
+- **投递时机修正：`followUp` → 默认 `steer`**（用户反馈）。`followUp` 要等 agent「本轮所有工具调用
+  跑完、正式收尾」才注入，于是「后台命令结束」这类通知会排在一整轮长活后面 —— 信箱里越堆越多，
+  时效性全丢（实测一条 bg-done 通知等了一整轮）。现在忙时在**下一个窗口**（当前 assistant turn 的
+  工具调用跑完、下一次 LLM 调用之前）就进上下文；会话空闲时两种模式都是立即起一轮，没区别。
+- 新增可选字段 `deliverAs`（`"steer"` / `"followUp"`）+ 环境变量 `PI_MAILBOX_DELIVER`：
+  优先级「消息 > env > steer」，写错的值当没写（不丢消息）。同批合并的 pi-auto 消息取最新一条的时机。
+  `contract.md` §2 新增字段与读方语义 6，`contractVersion` 不变（加字段 = 兼容变更）。
+- `bin/mailbox-send`：新增 `--follow-up` / `--steer`（不写则不落字段，跟读方默认）。
+- 新增导出 `resolveDeliverAs(message, env)`（纯函数），`test/presence.test.mjs` 断言三种优先级 +
+  `delivered.log` 里记上了 `deliverAs`。
+
 ## 0.3.0 — 2026-12-05
 
 - **信箱根单一真源**（审计 §1.1）：新增导出 `mailboxRoot(env)` —— `PI_MAILBOX_DIR` > 旧名

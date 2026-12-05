@@ -11,11 +11,13 @@ async function boot({ mode, hasUI, throwStale = false, send, seedPresence }) {
 	const mod = await import(`../index.ts?t=${Math.random()}`); // 拿一份全新模块实例（PRESENCE_DIR 在加载时确定）
 	const handlers = {};
 	const sent = [];
+	const sentOptions = [];
 	const notified = [];
 	const pi = {
 		on: (event, cb) => ((handlers[event] = cb), undefined),
 		getSessionName: () => null,
-		sendUserMessage: (text) => {
+		sendUserMessage: (text, options) => {
+			sentOptions.push(options);
 			if (send) return send(text, sent);
 			sent.push(text);
 		},
@@ -41,7 +43,7 @@ async function boot({ mode, hasUI, throwStale = false, send, seedPresence }) {
 	await handlers.session_start?.({}, ctx);
 	const presenceDir = join(home, ".pi", "agent", "mailbox", "presence");
 	const presence = join(presenceDir, `${process.pid}.json`);
-	return { home, handlers, presence, presenceDir, sent, notified };
+	return { home, handlers, presence, presenceDir, sent, sentOptions, notified };
 }
 
 test("rpc 会话（pi-web）必须进名册：网关的 presence 路由依赖它", async () => {
@@ -95,6 +97,46 @@ test("过期消息（expiresAt 已过）不注入：进程被杀后 pid 复用�
 	assert.match(readFileSync(logs, "utf8"), /昨天的指令/);
 	handlers.session_shutdown();
 	rmSync(home, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------- 投递时机（2026-12-05 用户反馈）
+// 全口径 followUp 会等「本轮所有工具调用跑完、agent 正式收尾」才插，一条后台命令结束的通知
+// 排在一整轮长活后面 ⇒ 信箱积压 + 失去时效性。默认改成 steer（下一个窗口）。
+const { resolveDeliverAs } = await import(`../index.ts?t=${Math.random()}`);
+
+function writeOne(home, payload) {
+	const inboxDir = join(home, ".pi", "agent", "mailbox", "inbox", String(process.pid));
+	fs.mkdirSync(inboxDir, { recursive: true });
+	fs.writeFileSync(join(inboxDir, "m.json"), JSON.stringify({ from: "pi-auto", ts: new Date().toISOString(), ...payload }));
+	return inboxDir;
+}
+
+test("默认投递时机是 steer（下一个窗口），不是等收尾的 followUp", async () => {
+	const { home, handlers, sent, sentOptions } = await boot({ mode: "tui", hasUI: true });
+	writeOne(home, { text: "【pi-auto 后台命令结束】rc=0", kind: null });
+	await handlers.session_start?.({}, ctxOf);
+	assert.deepEqual(sent, ["【pi-auto 后台命令结束】rc=0"]);
+	assert.equal(sentOptions[0]?.deliverAs, "steer");
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
+});
+
+test("消息自带 deliverAs 优先：handoff 这类必须等本轮收尾的写 followUp", async () => {
+	const { home, handlers, sentOptions } = await boot({ mode: "tui", hasUI: true });
+	writeOne(home, { text: "交接提醒", kind: "handoff", deliverAs: "followUp" });
+	await handlers.session_start?.({}, ctxOf);
+	assert.equal(sentOptions[0]?.deliverAs, "followUp");
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
+});
+
+test("PI_MAILBOX_DELIVER 可整体回退旧口径；写错的值当没写（不能因为读方升级就吞消息）", async () => {
+	assert.equal(resolveDeliverAs({}, { PI_MAILBOX_DELIVER: "followUp" }), "followUp");
+	assert.equal(resolveDeliverAs({}, { PI_MAILBOX_DELIVER: "followup" }), "followUp");
+	assert.equal(resolveDeliverAs({}, { PI_MAILBOX_DELIVER: "steer" }), "steer");
+	assert.equal(resolveDeliverAs({}, { PI_MAILBOX_DELIVER: "乱写" }), "steer");
+	assert.equal(resolveDeliverAs({ deliverAs: "steer" }, { PI_MAILBOX_DELIVER: "followUp" }), "steer", "消息自带优先于环境变量");
+	assert.equal(resolveDeliverAs({ deliverAs: "？？" }, { PI_MAILBOX_DELIVER: "followUp" }), "followUp", "写错就落到下一级");
 });
 
 // ---------------------------------------------------------------- 防丢消息 / 收件箱卫生（2026-12-05 审计）

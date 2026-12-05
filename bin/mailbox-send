@@ -14,11 +14,15 @@
   mailbox-send -n …                   # 干跑，只打印会投给谁
 
 选项：--from NAME（写进日志，默认 $MAILBOX_FROM 或调用者脚本名）、--stale SEC（心跳超过这么久的名册
-视为僵尸，默认 90s）、--json（配合 --list）。
+视为僵尸，默认 90s）、--json（配合 --list）、--follow-up（等这一轮收尾再插入；默认下一个窗口就插）。
 
-实现：把 {text, from, ts} 写进 `<信箱根>/inbox/<pid>/<ts>-<rand>.json`；
-插件 4s 内轮询到并用 pi.sendUserMessage(deliverAs="followUp") 注入。投递结果看
+实现：把 {text, from, ts, deliverAs?} 写进 `<信箱根>/inbox/<pid>/<ts>-<rand>.json`；
+插件 4s 内轮询到并 `pi.sendUserMessage({deliverAs})` 注入。投递结果看
 `<信箱根>/logs/delivered.log`。
+
+插什么时机：默认 `steer` —— agent 忙时在**下一个窗口**（当前 turn 的工具调用跑完、下一次 LLM
+调用之前）就进上下文，不等它正式收尾（`followUp` 会排在一整轮长活后面，通知会过期）。
+需要「等这轮干完」的用 `--follow-up`（或 env `PI_MAILBOX_DELIVER=followUp`）。
 
 信箱根与两类文件的字段表：见本仓 `contract.md`（contractVersion: 1）。根只由 priority 解析：
 `PI_MAILBOX_DIR` > `PI_AUTO_MAILBOX_DIR` > `PI_WECHAT_MAILBOX` > `~/.pi/agent/mailbox`
@@ -65,6 +69,8 @@ def parse(argv: list[str]) -> dict:
         "json": False,
         "stale": 90.0,
         "from": os.environ.get("MAILBOX_FROM") or Path(sys.argv[0]).name,
+        # 投递时机：None = 不写字段（由读方默认 steer）；显式 --follow-up/--steer 才落盘
+        "deliver": None,
         "text": [],
     }
     i = 0
@@ -103,6 +109,10 @@ def parse(argv: list[str]) -> dict:
         elif a == "--from":
             i += 1
             opts["from"] = argv[i] if i < len(argv) else opts["from"]
+        elif a in ("--follow-up", "--followup"):
+            opts["deliver"] = "followUp"
+        elif a == "--steer":
+            opts["deliver"] = "steer"
         elif a == "--":
             opts["text"].extend(argv[i + 1 :])
             break
@@ -163,7 +173,7 @@ def matches(entry: dict, opts: dict) -> bool:
     return True
 
 
-def deliver(entry: dict, text: str, sender: str, dry: bool) -> bool:
+def deliver(entry: dict, text: str, sender: str, dry: bool, deliver_as: str | None = None) -> bool:
     pid = int(entry["pid"])
     inbox = INBOX / str(pid)
     stamp = f"{int(time.time() * 1000)}-{''.join(random.choices(string.ascii_lowercase, k=4))}"
@@ -173,6 +183,8 @@ def deliver(entry: dict, text: str, sender: str, dry: bool) -> bool:
         # 契约口径（contract.md §3）：ISO-8601 UTC，毫秒精度，带 Z —— 与 `new Date().toISOString()` 同式。
         "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
     }
+    if deliver_as:
+        payload["deliverAs"] = deliver_as
     if dry:
         print(f"[dry-run] 会投给 pid {pid}  ({entry.get('cwd')})  {len(text)} 字符")
         return True
@@ -220,8 +232,9 @@ def main() -> int:
               file=sys.stderr)
         return 3
     ok = 0
+    deliver_as = opts["deliver"] or (os.environ.get("PI_MAILBOX_DELIVER") or "").strip() or None
     for e in targets:
-        ok += 1 if deliver(e, text, opts["from"], opts["dry"]) else 0
+        ok += 1 if deliver(e, text, opts["from"], opts["dry"], deliver_as) else 0
     return 0 if ok else 1
 
 

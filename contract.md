@@ -70,6 +70,7 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 | `cwd` | 可选 | string \| null | pi-auto 专用：这条属于哪个工作目录 |
 | `kind` | 可选 | `timer` \| `nudge` \| `idle` \| `handoff` \| null | pi-auto 专用：类别 |
 | `dedupeKey` | 可选 | string \| null | pi-auto 专用：同 key 的未投递件只留一条 |
+| `deliverAs` | 可选 | `"steer"` \| `"followUp"` | 投递时机（见读方语义 6）；缺失 = 跟读方默认（`steer`） |
 
 读方语义（`planDelivery()` + `drainInbox()`）：
 
@@ -78,6 +79,14 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 3. **去重**：`from === "pi-auto"` 且 `dedupeKey` 相同的多条，只留最新（先比 `ts`，`ts` 相同比文件名）。
 4. **过期**：`expiresAt` 已过 ⇒ 扣下留证。
 5. 解析失败 ⇒ 改名 `.bad` 并记 `logs/error.log`（不静默丢）。
+6. **投递时机（`deliverAs`，2026-12-05 新增）**：默认 `steer` —— 会话忙时在**下一个窗口**
+   （当前 assistant turn 的工具调用跑完、下一次 LLM 调用之前）就进上下文，不等 agent 正式收尾；
+   会话空闲时两种模式都立即起一轮，没有区别。发送方需要「等这一轮干完」时才写 `"followUp"`
+   （pi-auto 的 `handoff` 就是这种）。优先级：消息 `deliverAs` > 环境变量 `PI_MAILBOX_DELIVER`
+   > `steer`；写错的值当没写（不丢消息）。同一批合并的 pi-auto 消息取**最新一条**的时机。
+
+为什么要区分：全口径 `followUp` 会让「后台命令结束」这类通知排在一整轮长活后面，信箱积压、通知过期
+（实测等了一整轮）；`steer` 才是「下一个窗口就插」的口径。
 
 ## 3. 时间戳口径
 
@@ -93,7 +102,7 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 | # | 写方 | 写什么 | 目录来源 |
 |---|---|---|---|
 | 1 | `pi-mailbox/bin/mailbox-send`（Python） | `inbox/<pid>/*.json`：`text` / `from` / `ts` | `mailbox_root()` |
-| 2 | `pi-auto/src/state.ts:enqueueMailbox` | `inbox/<pid>/*.json`：`text` / `from:"pi-auto"` / `kind` / `cwd` / `dedupeKey` / `ts` / `expiresAt` | `mailboxRoot()` |
+| 2 | `pi-auto/src/state.ts:enqueueMailbox` | `inbox/<pid>/*.json`：`text` / `from:"pi-auto"` / `kind` / `cwd` / `dedupeKey` / `deliverAs`（仅 handoff 写） / `ts` / `expiresAt` | `mailboxRoot()` |
 | 3 | `pi-wechat-gateway/src/mailbox.ts:deliverInbox` | `inbox/<pid>/*.json`：`text` / `from:"wechat:<slug>"` / `ts` / `expiresAt` | `loadConfig().mailboxDir` |
 | 4 | `pi-session-lock/follow.mjs:sendToMailbox` | `inbox/<pid>/*.json`：`text` / `from:"session-follow"` / `ts` / `expiresAt` | `core.mjs:mailboxRoot()` |
 | 5 | 外部脚本（boot-agents、watchdog、手工 nudge） | `inbox/<pid>/*.json` 或读 `presence/` | 自行按 §0 解析 |
@@ -117,3 +126,4 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-05 | 1 | 首版：统一信箱根（`PI_MAILBOX_DIR` 推定，旧名降级为别名）+ 两类文件字段表 + 5 写方清单 |
+| 2026-12-05 | 1 | 加可选字段 `deliverAs`（兼容变更，版本不变）：投递时机从全口径 `followUp` 改为默认 `steer`，发送方可逐条回退 |
