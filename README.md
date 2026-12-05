@@ -21,6 +21,9 @@
             该会话上下文（followUp）
 ```
 
+- **信箱根只有一个解析口径**（`mailboxRoot(env)`）：`PI_MAILBOX_DIR` > 旧名 `PI_AUTO_MAILBOX_DIR` /
+  `PI_WECHAT_MAILBOX` > `~/.pi/agent/mailbox`。默认不跟 `PI_CODING_AGENT_DIR`（不迁移已有数据）。
+  字段表、5 个写方清单、时间戳口径见 [`contract.md`](contract.md)（`contractVersion: 1`）。
 - 只在**有 UI** 的会话注册（`tui` 与 `rpc`；pi-web 就是 rpc）；`pi -p` / `json` 模式不留名册。
 - 子代理进程默认不加载 ambient 扩展，因此天然收不到外部消息。
 - 自动化托管会话（tmux 里的 `boot-*`）照样留名册（`boot: true`），但发送方默认跳过（它们走 `nudge.sh`，避免重复投递）。

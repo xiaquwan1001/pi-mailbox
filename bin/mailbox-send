@@ -16,9 +16,13 @@
 选项：--from NAME（写进日志，默认 $MAILBOX_FROM 或调用者脚本名）、--stale SEC（心跳超过这么久的名册
 视为僵尸，默认 90s）、--json（配合 --list）。
 
-实现：把 {text, from, ts} 写进 `~/.pi/agent/mailbox/inbox/<pid>/<ts>-<rand>.json`；
+实现：把 {text, from, ts} 写进 `<信箱根>/inbox/<pid>/<ts>-<rand>.json`；
 插件 4s 内轮询到并用 pi.sendUserMessage(deliverAs="followUp") 注入。投递结果看
-`~/.pi/agent/mailbox/logs/delivered.log`。
+`<信箱根>/logs/delivered.log`。
+
+信箱根与两类文件的字段表：见本仓 `contract.md`（contractVersion: 1）。根只由 priority 解析：
+`PI_MAILBOX_DIR` > `PI_AUTO_MAILBOX_DIR` > `PI_WECHAT_MAILBOX` > `~/.pi/agent/mailbox`
+（后两个旧名只作只读别名；默认不跟 `PI_CODING_AGENT_DIR`）。与 `index.ts:mailboxRoot()` 同式。
 """
 from __future__ import annotations
 
@@ -28,11 +32,24 @@ import random
 import string
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-HOME = Path(os.path.expanduser("~"))
-MAILBOX = HOME / ".pi" / "agent" / "mailbox"
+# 旧名只作只读别名（写方历史上各设一个，读方不认它们 ⇒「发了没反应」）；优先级见 contract.md。
+MAILBOX_ENV_NAMES = ("PI_MAILBOX_DIR", "PI_AUTO_MAILBOX_DIR", "PI_WECHAT_MAILBOX")
+
+
+def mailbox_root(env: dict | None = None) -> Path:
+    """信箱根：与 pi-mailbox 的 `mailboxRoot()` 同优先级（契约 D1，见 contract.md）。"""
+    source = os.environ if env is None else env
+    for name in MAILBOX_ENV_NAMES:
+        value = (source.get(name) or "").strip()
+        if value:
+            return Path(os.path.expanduser(value))
+    return Path(os.path.expanduser("~")) / ".pi" / "agent" / "mailbox"
+
+
+MAILBOX = mailbox_root()
 PRESENCE = MAILBOX / "presence"
 INBOX = MAILBOX / "inbox"
 
@@ -150,7 +167,12 @@ def deliver(entry: dict, text: str, sender: str, dry: bool) -> bool:
     pid = int(entry["pid"])
     inbox = INBOX / str(pid)
     stamp = f"{int(time.time() * 1000)}-{''.join(random.choices(string.ascii_lowercase, k=4))}"
-    payload = {"text": text, "from": sender, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    payload = {
+        "text": text,
+        "from": sender,
+        # 契约口径（contract.md §3）：ISO-8601 UTC，毫秒精度，带 Z —— 与 `new Date().toISOString()` 同式。
+        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
     if dry:
         print(f"[dry-run] 会投给 pid {pid}  ({entry.get('cwd')})  {len(text)} 字符")
         return True

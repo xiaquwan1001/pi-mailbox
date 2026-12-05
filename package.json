@@ -1,6 +1,6 @@
 {
   "name": "pi-mailbox",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "File-mailbox channel into running interactive pi sessions: a presence roster plus inbox/<pid>/*.json that the extension injects as user messages (deliverAs=followUp), with expiresAt so stale items never look freshly received.",
   "keywords": [
     "pi",
@@ -33,6 +33,7 @@
   "files": [
     "index.ts",
     "bin",
+    "contract.md",
     "README.md",
     "CHANGELOG.md"
   ],

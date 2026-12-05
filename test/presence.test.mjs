@@ -1,16 +1,17 @@
 // pi-mailbox 名册门禁：pi-web 走 `--mode rpc`，若只在 tui 注册，网关就永远找不到会话（2026-12-04 微信入站停在 pending 的原因）。
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-async function boot({ mode, hasUI, throwStale = false, send }) {
+async function boot({ mode, hasUI, throwStale = false, send, seedPresence }) {
 	const home = mkdtempSync(join(tmpdir(), "pi-mailbox-test-"));
 	process.env.HOME = home;
 	const mod = await import(`../index.ts?t=${Math.random()}`); // 拿一份全新模块实例（PRESENCE_DIR 在加载时确定）
 	const handlers = {};
 	const sent = [];
+	const notified = [];
 	const pi = {
 		on: (event, cb) => ((handlers[event] = cb), undefined),
 		getSessionName: () => null,
@@ -29,13 +30,18 @@ async function boot({ mode, hasUI, throwStale = false, send }) {
 			if (throwStale) throw new Error("This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx");
 			return true;
 		},
-		ui: { notify: () => undefined },
+		ui: { notify: (text) => notified.push(text) },
 	};
 	mod.default(pi);
+	// 契约自检在 session_start 里跑，预置的名册必须在这之前落盘
+	if (seedPresence) {
+		mkdirSync(join(home, ".pi", "agent", "mailbox", "presence"), { recursive: true });
+		writeFileSync(join(home, ".pi", "agent", "mailbox", "presence", `${seedPresence.pid ?? process.pid}.json`), JSON.stringify(seedPresence));
+	}
 	await handlers.session_start?.({}, ctx);
 	const presenceDir = join(home, ".pi", "agent", "mailbox", "presence");
 	const presence = join(presenceDir, `${process.pid}.json`);
-	return { home, handlers, presence, presenceDir, sent };
+	return { home, handlers, presence, presenceDir, sent, notified };
 }
 
 test("rpc 会话（pi-web）必须进名册：网关的 presence 路由依赖它", async () => {
@@ -203,4 +209,43 @@ test("同 dedupeKey 只留最新，其余扣下并留痕", () => {
 	assert.equal(plan.merged, null);
 	assert.deepEqual(plan.singles.map((i) => i.message.text), ["新"]);
 	assert.deepEqual(plan.dropped, [{ file: "100-pi-auto.json", reason: "dedupe:timer:/tmp/project" }]);
+});
+
+// ---------------------------------------------------------------- 契约自检（contract.md，contractVersion: 1）
+// 版本漂移不是失败：滚动升级期活着的旧/新进程会一直写版本不同的名册（每 15s 重写），
+// 按失败处理就是每次 reload 弹一次且永不消失 —— 只记 note 日志，不打扰用户。
+test("契约自检：presence 版本漂移（v=2）⇒ 不弹窗、只记 note 日志，绝不抛", async () => {
+	const { home, handlers, notified, presence } = await boot({
+		mode: "tui",
+		hasUI: true,
+		seedPresence: { pid: process.pid, cwd: "/tmp/project", heartbeatAt: new Date().toISOString(), contractVersion: 2 },
+	});
+	assert.deepEqual(notified, [], "版本漂移不弹窗（响亮失败不能退化成噪声）");
+	const logs = join(home, ".pi", "agent", "mailbox", "logs");
+	assert.match(readFileSync(join(logs, "contract-selfcheck-note.log"), "utf8"), /更新版本的插件/, "提示要留档");
+	assert.equal(existsSync(join(logs, "error.log")), false, "版本漂移不得写 error.log");
+	assert.equal(JSON.parse(readFileSync(presence, "utf8")).contractVersion, 1, "本进程名册用当前版本覆盖");
+	assert.ok(handlers.session_shutdown, "session_start 没有抛（否则连处理器都注册不上）");
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
+});
+
+// P1 现场：本机 3 个活着的旧 pi 进程写的名册没有 contractVersion —— 每次启动都误报过。
+test("契约自检：活着的旧进程名册缺 contractVersion ⇒ 不弹窗、不写 error.log", async () => {
+	const { home, handlers, notified } = await boot({
+		mode: "tui",
+		hasUI: true,
+		seedPresence: { pid: process.pid, cwd: "/tmp/project", heartbeatAt: new Date().toISOString() },
+	});
+	assert.deepEqual(notified, [], "兼容期旧名册不是失败");
+	assert.equal(existsSync(join(home, ".pi", "agent", "mailbox", "logs", "error.log")), false);
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
+});
+
+test("契约自检：名册干净 ⇒ 一次都不打扰", async () => {
+	const { home, handlers, notified } = await boot({ mode: "tui", hasUI: true });
+	assert.deepEqual(notified, []);
+	handlers.session_shutdown();
+	rmSync(home, { recursive: true, force: true });
 });

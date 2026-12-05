@@ -7,9 +7,9 @@
  * 需求是「直接注入一条会话消息到那个 agent 窗口」。
  *
  * 机制（进程内插件 + 文件信箱，不依赖 tmux/tty/输入法）：
- *   1. 每个 TUI 会话写一份在线名册 `~/.pi/agent/mailbox/presence/<pid>.json`
+ *   1. 每个 TUI 会话写一份在线名册 `<mailboxRoot()>/presence/<pid>.json`
  *      （pid / sessionId / sessionFile / cwd / 是否自动化托管 / 心跳时间），每 15s 刷新，退出时删除。
- *   2. 外部脚本 `bin/mailbox-send` 往 `~/.pi/agent/mailbox/inbox/<pid>/` 落一个 JSON 文件。
+ *   2. 外部脚本 `bin/mailbox-send` 往 `<mailboxRoot()>/inbox/<pid>/` 落一个 JSON 文件。
  *   3. 本插件每 4s 扫自己的收件箱，读到就用 `pi.sendUserMessage(text, {deliverAs:"followUp"})`
  *      注入 —— 等同于用户自己敲这句话（会真正起一轮），忙时排在本轮之后，不打断在跑的活。
  *
@@ -19,13 +19,48 @@
  *   - 自动化托管会话（tmux 里的 `boot-*`）照样留名册（标 `boot: true`），但发送方默认跳过它们
  *     （那些会话走 `nudge.sh` 的 tmux 通道，避免同一句话投递两次）。
  *   - 任何异常都吞掉并写 `mailbox/logs/error.log`：绝不因为信箱坏了影响会话本身。
+ *
+ * 目录根与两类文件的字段表在本仓 `contract.md`（contractVersion: 1）：根只由 `mailboxRoot()` 解析，
+ * 5 个写方（mailbox-send / pi-auto / pi-wechat-gateway / pi-session-lock / 外部脚本）都指向它。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-const MAILBOX = path.join(os.homedir(), ".pi", "agent", "mailbox");
+/**
+ * 契约版本（真源是 `contract.md`）。读方在 session_start 拿它与磁盘上的 presence 比对：
+ * 真失败（见 `SelfCheckResult.problems`）只 notify 一次 + 记日志，版本漂移只记提示，绝不抛异常。
+ */
+export const CONTRACT_VERSION = 1;
+
+/**
+ * `~` / `~/x` 展开成 `<home>/x`（与 `bin/mailbox-send` 的 `os.path.expanduser` 同式；`~user` 不支持，原样返回）。
+ * 不展开的话 `PI_MAILBOX_DIR=~/mbox` 在 TS 侧是字面量目录 `<cwd>/~/mbox`，与 Python 写方算的不是一个地方。
+ */
+function expandHomeTilde(p: string): string {
+	if (p === "~") return os.homedir();
+	if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+	return p;
+}
+
+/**
+ * 信箱根 —— 唯一的解析口径（契约 D1）：
+ *   `PI_MAILBOX_DIR` > `PI_AUTO_MAILBOX_DIR` > `PI_WECHAT_MAILBOX` > `~/.pi/agent/mailbox`
+ * 两个旧名只作**只读别名**（写方历史上各设一个，读方不认它们 ⇒「发了没反应」）。
+ * 默认**不跟** `PI_CODING_AGENT_DIR`：保持现状，不迁移任何已有数据。
+ * `~` 前缀两侧都展开（Python `expanduser` / TS `os.homedir()`），否则同一个变量两边落点不同。
+ */
+export function mailboxRoot(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): string {
+	return expandHomeTilde(
+		env.PI_MAILBOX_DIR?.trim() ||
+			env.PI_AUTO_MAILBOX_DIR?.trim() ||
+			env.PI_WECHAT_MAILBOX?.trim() ||
+			path.join(os.homedir(), ".pi", "agent", "mailbox"),
+	);
+}
+
+const MAILBOX = mailboxRoot();
 const PRESENCE_DIR = path.join(MAILBOX, "presence");
 const INBOX_DIR = path.join(MAILBOX, "inbox");
 const LOG_DIR = path.join(MAILBOX, "logs");
@@ -46,6 +81,16 @@ type InboxMessage = {
 };
 
 export type InboxItem = { file: string; message: InboxMessage };
+
+/**
+ * 过期判据（纯函数，跨包用例直接断言）：发送方写明 `expiresAt` 且已过就扣下，不自作主张执行。
+ * 缺字段/解析不出 = 不过期（老写方没有这个字段，不能因为升级读方就吞消息）；
+ * 无时区的历史写法按**本地时间**解释（契约「时间戳」节）。
+ */
+export function isExpired(message: InboxMessage, now: number = Date.now()): boolean {
+	const expiresAt = Date.parse(String(message.expiresAt ?? ""));
+	return Number.isFinite(expiresAt) && now > expiresAt;
+}
 
 export type DeliveryPlan = {
 	/** 逐条投递（与你来信时的顺序、原文一致）。 */
@@ -158,6 +203,73 @@ function logLine(kind: string, fields: Record<string, unknown>): void {
 
 function ensureDirs(): void {
 	for (const dir of [PRESENCE_DIR, INBOX_DIR, LOG_DIR]) fs.mkdirSync(dir, { recursive: true });
+}
+
+/** presence 里读方真正依赖的必填字段（与 `contract.md` 的 presence 表一致）。 */
+const PRESENCE_REQUIRED = ["pid", "cwd", "heartbeatAt"] as const;
+
+/**
+ * 自检结果两条通道：`problems` = 真失败（调用方 notify 一次），
+ * `notes` = 非失败提示（版本漂移/兼容期旧写方，只记日志，不计入 `ok`）。
+ * 分开的原因（2026-12-05）：滚动升级期活着的旧进程会一直写缺席 `contractVersion` 的名册，
+ * 若算 problem，每次 `reload` 都弹一次且永远不消失 —— 响亮失败退化成噪声。
+ */
+export type SelfCheckResult = { ok: boolean; problems: string[]; notes: string[] };
+
+/**
+ * 契约自检（`session_start` 跑一次，见 `contract.md`）：目录可创建 + presence 可解析 + 版本一致。
+ * 纯读 + mkdir，**不抛**；问题逐条返回，调用方负责 notify 与记日志。
+ * 只看**活 pid** 的名册条目：死 pid 的残留文件是垃圾（`bin/mailbox-send` 会清），不算契约漂移。
+ *
+ * 版本判定（contract.md §5）：缺 `contractVersion`（兼容期/旧写方）与整数版本 ≠ 本读方都只是
+ * **提示**；只有「有值但不是整数」算失败。
+ */
+export function selfCheckMailbox(
+	root: string = MAILBOX,
+	version: number = CONTRACT_VERSION,
+	isAlive: (pid: number) => boolean = pidAlive,
+): SelfCheckResult {
+	const problems: string[] = [];
+	const notes: string[] = [];
+	for (const sub of ["presence", "inbox", "logs"]) {
+		try {
+			fs.mkdirSync(path.join(root, sub), { recursive: true });
+		} catch (error) {
+			problems.push(`目录不可创建 ${sub}: ${String(error)}`);
+		}
+	}
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(path.join(root, "presence")).filter((f) => f.endsWith(".json"));
+	} catch (error) {
+		problems.push(`presence 目录不可读: ${String(error)}`);
+		return { ok: false, problems, notes };
+	}
+	for (const name of names) {
+		const pid = Number(name.replace(/\.json$/, ""));
+		if (Number.isInteger(pid) && pid > 0 && !isAlive(pid)) continue;
+		let entry: Record<string, unknown>;
+		try {
+			entry = JSON.parse(fs.readFileSync(path.join(root, "presence", name), "utf-8"));
+		} catch {
+			problems.push(`presence 不可解析: ${name}`);
+			continue;
+		}
+		const missing = PRESENCE_REQUIRED.filter((key) => entry[key] == null || entry[key] === "");
+		if (missing.length) problems.push(`presence 缺必填字段(${missing.join("/")}): ${name}`);
+		const raw = entry.contractVersion;
+		if (raw == null || raw === "") {
+			// 滚动升级期：活着的旧进程由旧 writePresence 写名册，天生没这个字段（且每 15s 重写）。
+			notes.push(`presence 缺 contractVersion（兼容期/旧写方）: ${name}`);
+		} else if (typeof raw !== "number" || !Number.isInteger(raw)) {
+			problems.push(`presence 契约版本不是整数(${String(raw)}): ${name}`);
+		} else if (raw > version) {
+			notes.push(`有会话在跑更新版本的插件（presence 契约版本 ${raw} > 本读方 ${version}，重启它们即可消除）: ${name}`);
+		} else if (raw < version) {
+			notes.push(`presence 契约版本 ${raw} < 本读方 ${version}（旧写方，重启它们即可消除）: ${name}`);
+		}
+	}
+	return { ok: problems.length === 0, problems, notes };
 }
 
 /** pid 还活着吗？EPERM 也算活着（别人的进程）。 */
@@ -277,6 +389,8 @@ function writePresence(pi: ExtensionAPI): void {
 		ensureDirs();
 		const payload = {
 			pid: process.pid,
+			// 写方标自己的契约版本：读方拿它自检，对不上就报一次（契约.md 的「未知字段策略」）
+			contractVersion: CONTRACT_VERSION,
 			sessionId: ctx.sessionManager.getSessionId(),
 			sessionFile: ctx.sessionManager.getSessionFile() ?? null,
 			cwd: ctx.sessionManager.getCwd() || ctx.cwd,
@@ -356,8 +470,7 @@ function drainInbox(pi: ExtensionAPI): number {
 		// 过期语义（2026-12-05）：发送方（微信网关 / pi-auto 计时器）写明 expiresAt。
 		// 进程被杀的会话会把消息留在 `inbox/<pid>/`；pid 被新会话复用时，这条旧指令会像“刚收到”一样注入。
 		// 过期就直接扣下，改名留证并记日志，不自作主张执行。
-		const expiresAt = Date.parse(String(message.expiresAt ?? ""));
-		if (Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+		if (isExpired(message)) {
 			try {
 				fs.renameSync(claimed, `${claimed}.expired`);
 			} catch {
@@ -433,6 +546,21 @@ export default function (pi: ExtensionAPI) {
 		if (!ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
 		try {
 			ensureDirs();
+			// 契约自检：只在这里报一次，绝不抛（信箱坏了不能影响会话本身）
+			const check = selfCheckMailbox();
+			// 版本漂移/兼容期旧写方只算提示：每次 reload 都弹窗等于把「响亮失败」降级成噪声。
+			if (check.notes.length) {
+				logLine("contract-selfcheck-note", { where: "contract-selfcheck", contractVersion: CONTRACT_VERSION, notes: check.notes.slice(0, 20) });
+			}
+			if (!check.ok) {
+				logLine("error", { where: "contract-selfcheck", contractVersion: CONTRACT_VERSION, problems: check.problems.slice(0, 20) });
+				try {
+					const more = check.problems.length > 3 ? ` …（共 ${check.problems.length} 项，详见 ${path.join(LOG_DIR, "error.log")}）` : "";
+					ctx.ui.notify(`pi-mailbox 契约自检未通过（contractVersion=${CONTRACT_VERSION}）：${check.problems.slice(0, 3).join("；")}${more}`, "warning");
+				} catch {
+					/* notify 本身失败也不再追 */
+				}
+			}
 			state.ctx = ctx;
 			state.startedAt = new Date().toISOString();
 			state.presenceFile = path.join(PRESENCE_DIR, `${process.pid}.json`);
