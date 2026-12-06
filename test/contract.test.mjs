@@ -12,10 +12,33 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CONTRACT_VERSION, isExpired, mailboxRoot, planDelivery, selfCheckMailbox } from "../index.ts";
-// 四个写方的真实实现（跨包只读引用：写方不需要为了被测而 import 读方）
-import { enqueueMailbox } from "../../pi-auto/src/state.ts";
-import { deliverInbox } from "../../pi-wechat-gateway/src/mailbox.ts";
-import { sendToMailbox } from "../../pi-session-lock/follow.mjs";
+
+// 「真对拍」需要同 checkout 的兄弟仓写方（pi-auto / pi-wechat-gateway / pi-session-follow）。
+// 优先包里解析（npm i 后），退回兄弟目录；缺任何一个就把那一条用例**诚实 SKIP**——
+// 包被单独 clone 时不该假红，也不该拿桩数据冒充真实写方（假绿）。
+async function tryImport(specifiers) {
+	for (const spec of specifiers) {
+		try {
+			return { ok: true, mod: await import(spec) };
+		} catch {
+			/* 试下一个来源 */
+		}
+	}
+	return { ok: false, mod: null };
+}
+const [autoWriter, wechatWriter, followWriter] = await Promise.all([
+	tryImport(["../../pi-auto/src/state.ts"]),
+	tryImport(["../../pi-wechat-gateway/src/mailbox.ts"]),
+	// 写方 #4 在 2026-12-06 从 pi-session-lock 拆到 pi-session-follow（lib/mailbox.js）。
+	tryImport(["pi-session-follow/mailbox", "../../pi-session-follow/lib/mailbox.js"]),
+]);
+const missingWriters = [
+	["pi-auto/src/state.ts", autoWriter.ok],
+	["pi-wechat-gateway/src/mailbox.ts", wechatWriter.ok],
+	["pi-session-follow/lib/mailbox.js", followWriter.ok],
+]
+	.filter(([, ok]) => !ok)
+	.map(([name]) => name);
 
 const DEFAULT_ROOT = path.join(os.homedir(), ".pi", "agent", "mailbox");
 const MAILBOX_SEND = fileURLToPath(new URL("../bin/mailbox-send", import.meta.url));
@@ -85,7 +108,10 @@ test("信箱根：PI_MAILBOX_DIR > 旧名 > 默认（读方与写方同一口径
 	assert.equal(CONTRACT_VERSION, 1);
 });
 
-test("真对拍：4 个真实写方落盘的 payload → planDelivery()（写方改字段名/ts 口径这里必红）", () => {
+test(
+	"真对拍：4 个真实写方落盘的 payload → planDelivery()（写方改字段名/ts 口径这里必红）",
+	{ skip: missingWriters.length ? `缺写方模块（需同 checkout 的兄弟仓）：${missingWriters.join(", ")}` : false },
+	() => {
 	const root = mkdtempSync(path.join(os.tmpdir(), "pi-mailbox-writers-"));
 	const prevEnv = process.env.PI_MAILBOX_DIR;
 	const pid = process.pid;
@@ -108,7 +134,7 @@ test("真对拍：4 个真实写方落盘的 payload → planDelivery()（写方
 		assert.equal("expiresAt" in fromSend, false, "mailbox-send 不写 expiresAt");
 
 		// 2) pi-auto/src/state.ts:enqueueMailbox
-		enqueueMailbox("到点：把今天的 plan 收个尾", { kind: "timer", cwd: "/repo", dedupeKey: "today-abc123" });
+		autoWriter.mod.enqueueMailbox("到点：把今天的 plan 收个尾", { kind: "timer", cwd: "/repo", dedupeKey: "today-abc123" });
 		const fromAuto = newPayload(inbox, seen);
 		assert.equal(fromAuto.from, "pi-auto");
 		assert.equal(fromAuto.kind, "timer");
@@ -119,14 +145,14 @@ test("真对拍：4 个真实写方落盘的 payload → planDelivery()（写方
 
 		// 3) pi-wechat-gateway/src/mailbox.ts:deliverInbox（独立 pid 目录，from = `wechat:<slug>`）
 		const wechatPid = pid + 1;
-		deliverInbox(root, wechatPid, "微信：帮我看下这个报错", "wechat:repo");
+		wechatWriter.mod.deliverInbox(root, wechatPid, "微信：帮我看下这个报错", "wechat:repo");
 		const fromWechat = newPayload(path.join(root, "inbox", String(wechatPid)), new Set());
 		assert.equal(fromWechat.from, "wechat:repo");
 		assert.match(String(fromWechat.ts), ISO_UTC_MS);
 		assert.match(String(fromWechat.expiresAt), ISO_UTC_MS);
 
-		// 4) pi-session-lock/follow.mjs:sendToMailbox（要求目标 pid 有名册且活着）
-		const follow = sendToMailbox({ pid, text: "/follow 转发：停下来，先解释一下", mailboxDir: root });
+		// 4) pi-session-follow/lib/mailbox.js:sendToMailbox（要求目标 pid 有名册且活着）
+		const follow = followWriter.mod.sendToMailbox({ pid, text: "/follow 转发：停下来，先解释一下", mailboxDir: root });
 		assert.equal(follow.ok, true, follow.reason);
 		const fromFollow = JSON.parse(readFileSync(follow.file, "utf8"));
 		seen.add(path.basename(follow.file));

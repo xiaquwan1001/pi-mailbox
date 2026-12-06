@@ -1,0 +1,12 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # 跨包契约用例需要兄弟仓写方；单独 clone 时该用例诚实 SKIP，其余照跑。
+      - run: npm test

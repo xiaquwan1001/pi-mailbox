@@ -27,7 +27,7 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 | 写（CLI） | `pi-mailbox/bin/mailbox-send` | `mailbox_root(env=None)`（Python，同优先级） |
 | 写 | `pi-auto/src/state.ts` | `mailboxRoot(env)` |
 | 写 | `pi-wechat-gateway/src/config.ts` | `mailboxRoot(env)` / `loadConfig().mailboxDir` |
-| 写 | `pi-session-lock/follow.mjs`、`core.mjs` | `sendToMailbox()` / `readPresence()`（`core.mjs: mailboxRoot(env)`） |
+| 写 | `pi-session-follow/lib/mailbox.js`、`pi-session-lock/core.mjs` | `sendToMailbox()`（0.1.0 起从 pi-session-lock 拆出）/ `core.mjs:readPresence()` |
 | 写（外部） | 任意脚本（boot-agents、watchdog、手工 nudge） | 同上优先级的目录 |
 
 根下三个子目录：`presence/`、`inbox/`、`logs/`。
@@ -104,7 +104,7 @@ PI_WECHAT_MAILBOX       # 旧名，只读别名（deprecated）
 | 1 | `pi-mailbox/bin/mailbox-send`（Python） | `inbox/<pid>/*.json`：`text` / `from` / `ts` | `mailbox_root()` |
 | 2 | `pi-auto/src/state.ts:enqueueMailbox` | `inbox/<pid>/*.json`：`text` / `from:"pi-auto"` / `kind` / `cwd` / `dedupeKey` / `deliverAs`（仅 handoff 写） / `ts` / `expiresAt` | `mailboxRoot()` |
 | 3 | `pi-wechat-gateway/src/mailbox.ts:deliverInbox` | `inbox/<pid>/*.json`：`text` / `from:"wechat:<slug>"` / `ts` / `expiresAt` | `loadConfig().mailboxDir` |
-| 4 | `pi-session-lock/follow.mjs:sendToMailbox` | `inbox/<pid>/*.json`：`text` / `from:"session-follow"` / `ts` / `expiresAt` | `core.mjs:mailboxRoot()` |
+| 4 | `pi-session-follow/lib/mailbox.js:sendToMailbox` | `inbox/<pid>/*.json`：`text` / `from`（默认 `"session-follow"`；`session-lock`/`follow` 会覆盖） / `ts` / `expiresAt` | 同包 `mailboxRoot(env)` |
 | 5 | 外部脚本（boot-agents、watchdog、手工 nudge） | `inbox/<pid>/*.json` 或读 `presence/` | 自行按 §0 解析 |
 
 唯一写 presence 的是 `pi-mailbox/index.ts`；其余写方只写 inbox（+ 读 presence）。

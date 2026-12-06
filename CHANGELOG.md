@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- 新增 `.github/workflows/ci.yml`（单独 clone 时跨包契约用例诚实 SKIP，其余照跑）。
+- **跨包契约测试修复**：写方 #4 在 2026-12-06 从 `pi-session-lock/follow.mjs` 拆到 `pi-session-follow/lib/mailbox.js`，`test/contract.test.mjs` 仍 import 旧路径 ⇒ `npm test` 直接 `ERR_MODULE_NOT_FOUND`、整份「4 写方 → 读方」对拍不再运行。现改为「先按包名 `pi-session-follow/mailbox` 解析、退回同 checkout 兄弟目录」；写方模块缺失时该条用例**诚实 SKIP**（不假红、不拿桩数据假绿）。`contract.md` 的写方表同步改到新位置。测试 17 → 26 条全绿。
+- 仓库卫生：`bin/__pycache__/*.pyc` 已从版本库移除，`.gitignore` 补 `__pycache__/`、`*.pyc`（此前每跑一次 Python 就产生二进制 diff）。
+
 ## 0.4.0 — 2026-12-05
 
 - **投递时机修正：`followUp` → 默认 `steer`**（用户反馈）。`followUp` 要等 agent「本轮所有工具调用
