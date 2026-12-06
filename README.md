@@ -1,5 +1,8 @@
 # pi-mailbox
 
+> **本仓已归档（2026-12-06）**：源码与 git 历史已并入 monorepo `xiaquwan1001/pi-plugins`（路径 `pi-mailbox/`），本仓只读保留。npm 包仍独立发布：`pi-mailbox`。
+
+
 **给正在跑的交互式 pi 会话递一句话。** 外部脚本（夜间收尾、watchdog、微信网关、手工 nudge）把一个 JSON
 落进文件信箱，插件在 4 秒内用 `pi.sendUserMessage(text, { deliverAs })` 注入 —— 等同于用户自己
 敲了这句话，会真正起一轮。默认 `deliverAs="steer"`：**会话忙时在下一个窗口就插进去**
