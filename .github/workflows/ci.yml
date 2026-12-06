@@ -10,3 +10,7 @@ jobs:
           node-version: "24"
       # 跨包契约用例需要兄弟仓写方；单独 clone 时该用例诚实 SKIP，其余照跑。
       - run: npm test
+      # 跨仓契约 gate（本仓 bin/contract-check.mjs）：脚本从自身位置向上找 pi-plugins 根做真检查，
+      # 单仓 checkout 找不到 ⇒ 自己 exit 77 诚实 SKIP。77 = SKIP，其余非 0 一律让 CI 红。
+      - name: cross-repo contract
+        run: node bin/contract-check.mjs || [ $? -eq 77 ]

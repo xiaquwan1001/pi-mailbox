@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- 新增 `bin/contract-check.mjs`：**跨仓契约 gate**（13 条，源自 2026-12-05 的 C1–C13，删掉退役插件
+  pi-sub-view / pi-sessions-index / pi-undo / pi-review-chain 的 7 条）。检查 5 份 `mailboxRoot()` 行为同式、
+  `contract.md` 与读方 `CONTRACT_VERSION` 一致、`core.mjs` 的 `CORE_API_VERSION`、`pi-auto` 的 `autoRoot()`
+  与 bash↔TS 三路径逐字一致、`plan.json` v>2 拒写与未知顶层键保留、wechat vendor 精确版本+探针、
+  handoff auto 前置判据、write-guard 缺 `truncation` 按截断。从脚本自身位置向上找 `pi-plugins` 根，
+  找不到（单仓 clone / CI）打印 `SKIP` 并 `exit 77`，不假 PASS；阴性对照：改坏一份 `mailboxRoot()` 优先级即 `FAIL`。
+- 5 个写方仓（本仓 / pi-auto / pi-session-lock / pi-session-follow / pi-wechat-gateway）CI 各加一步
+  `node … || [ $? -eq 77 ]`：CI 单仓 checkout 恒为 77 SKIP，本机 `~/pi-plugins` 下才是真检查。
+- README 新增「跨仓契约怎么跑」一节。
+
 ## 0.4.1 — 2026-12-06
 
 - 新增 `.github/workflows/ci.yml`（单独 clone 时跨包契约用例诚实 SKIP，其余照跑）。

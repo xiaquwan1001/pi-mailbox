@@ -104,3 +104,20 @@ npm test   # node --test 'test/*.test.mjs'
 
 覆盖：rpc 会话必须进名册、无 UI 会话不进名册、旧 ctx 失效不刷错误日志、过期件不注入且留痕、
 投递时机（默认 `steer` / 消息自带 `deliverAs` / `PI_MAILBOX_DELIVER`）、防丢消息与收件箱卫生、同批合并与去重。
+
+## 跨仓契约怎么跑（`bin/contract-check.mjs`）
+
+`contract.md` 里的 5 份 `mailboxRoot()`、`pi-auto` 状态根、`plan.json` 版本闸、wechat vendor 版本/探针、
+handoff auto 前置判据、write-guard 截断兜底 —— 13 条跨仓不变量由一条脚本机检（只读源码/import 模块做行为
+断言，不联网、不改产品代码，临时目录一律 `mkdtemp`）：
+
+```bash
+node pi-mailbox/bin/contract-check.mjs     # 0 全 PASS / 1 有 FAIL / 77 诚实 SKIP
+```
+
+- **必须在 pi-plugins 检出里跑**：脚本从自身位置向上找同时含 `registry.tsv` 与 `pi-agent-handoff/` 的目录当根，
+  找到才做真检查；单仓 clone / CI 里找不到 ⇒ 打印 `SKIP` 并 `exit 77`，**不是假 PASS**。
+- 5 个写方仓（本仓 / pi-auto / pi-session-lock / pi-session-follow / pi-wechat-gateway）的 CI 各带一步
+  `node … || [ $? -eq 77 ]`：CI 是单仓 checkout、没有兄弟目录，所以那里恒为 77 SKIP，本机才真跑。
+- 阴性对照（证明它会红）：临时把任一写方 `mailboxRoot()` 的优先级改坏（例如把 `PI_WECHAT_MAILBOX` 提到
+  `PI_MAILBOX_DIR` 前面）⇒ `FAIL C1 五方 mailboxRoot 行为同式` + 退出码 1；还原后回到 `pass=13 fail=0`。
